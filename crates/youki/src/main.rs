@@ -62,23 +62,51 @@ enum YoukiSubCommand {
 
 /// This is the entry point in the container runtime. The binary is run by a high-level container runtime,
 /// with various flags passed. This parses the flags, creates and manages appropriate resources.
+/// Whether this subcommand can go on to execute code inside the container, and
+/// therefore needs `/proc/self/exe` to be a sealed anonymous file.
+///
+/// Only the commands that fork a container process can be attacked via
+/// CVE-2019-5736: `create` and `run` build an init container, `exec` builds a
+/// tenant container. Both paths reach
+/// `libcontainer::container::builder_impl::ContainerBuilderImpl`, which is the
+/// single place that calls `container_main_process`. Every other subcommand
+/// only loads existing state from disk (`start` merely notifies the already
+/// sealed init process created by `create`), so it can never hand
+/// `/proc/self/exe` to container-controlled code.
+fn requires_sealed_proc_exe(subcmd: &Option<YoukiSubCommand>) -> bool {
+    matches!(
+        subcmd,
+        Some(YoukiSubCommand::Standard(cmd)) if matches!(**cmd, StandardCmd::Create(_))
+    ) || matches!(
+        subcmd,
+        Some(YoukiSubCommand::Common(cmd))
+            if matches!(**cmd, CommonCmd::Exec(_) | CommonCmd::Run(_))
+    )
+}
+
 fn main() -> Result<()> {
+    let opts = Opts::parse();
+    if opts.version {
+        info::print_youki();
+        return Ok(());
+    }
+
     // A malicious container can gain access to the host machine by modifying youki's host
     // binary and infect it with malicious code. This vulnerability was first discovered
     // in runc and was assigned as CVE-2019-5736, but it also affects youki.
     //
     // The fix is to copy /proc/self/exe in an anonymous file descriptor (created via memfd_create),
-    // seal it and re-execute it. Because the final step is re-execution, this needs to be done at
-    // the beginning of this process.
+    // seal it and re-execute it.
+    //
+    // Sealing copies the whole binary into a memfd and re-executes, so it costs an extra execve
+    // on every invocation. Only the subcommands that can execute container code need it, and this
+    // must still happen before anything with side effects (logging, state files), because the
+    // re-execution restarts `main` from the top.
     //
     // Ref: https://github.com/opencontainers/runc/commit/0a8e4117e7f715d5fbeef398405813ce8e88558b
     // Ref: https://github.com/lxc/lxc/commit/6400238d08cdf1ca20d49bafb85f4e224348bf9d
-    pentacle::ensure_sealed().context("failed to seal /proc/self/exe")?;
-
-    let opts = Opts::parse();
-    if opts.version {
-        info::print_youki();
-        return Ok(());
+    if requires_sealed_proc_exe(&opts.subcmd) {
+        pentacle::ensure_sealed().context("failed to seal /proc/self/exe")?;
     }
 
     let mut app = Opts::command();
@@ -149,4 +177,51 @@ fn main() -> Result<()> {
         tracing::error!("error in executing command: {:?}", e);
     }
     cmd_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subcmd(args: &[&str]) -> Option<YoukiSubCommand> {
+        Opts::parse_from(args).subcmd
+    }
+
+    /// The commands that fork a container process. If a new subcommand ever
+    /// reaches `ContainerBuilderImpl`, it must be added here or it will run
+    /// without a sealed `/proc/self/exe` and reopen CVE-2019-5736.
+    #[test]
+    fn seals_for_commands_that_execute_container_code() {
+        assert!(requires_sealed_proc_exe(&subcmd(&["youki", "create", "c"])));
+        assert!(requires_sealed_proc_exe(&subcmd(&["youki", "run", "c"])));
+        assert!(requires_sealed_proc_exe(&subcmd(&[
+            "youki", "exec", "c", "--", "/bin/sh"
+        ])));
+    }
+
+    /// These only read state written by an earlier `create`; `start` notifies
+    /// the init process, which was already sealed when it was forked.
+    #[test]
+    fn does_not_seal_for_commands_that_cannot_execute_container_code() {
+        for args in [
+            vec!["youki", "start", "c"],
+            vec!["youki", "delete", "c"],
+            vec!["youki", "state", "c"],
+            vec!["youki", "kill", "c", "SIGKILL"],
+            vec!["youki", "pause", "c"],
+            vec!["youki", "resume", "c"],
+            vec!["youki", "list"],
+            vec!["youki", "ps", "c"],
+        ] {
+            assert!(
+                !requires_sealed_proc_exe(&subcmd(&args)),
+                "{args:?} should not pay for sealing"
+            );
+        }
+    }
+
+    #[test]
+    fn does_not_seal_when_no_subcommand_is_given() {
+        assert!(!requires_sealed_proc_exe(&None));
+    }
 }
